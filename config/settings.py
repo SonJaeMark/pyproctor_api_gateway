@@ -117,7 +117,10 @@ GRADING_SERVICE_URL = (
     os.environ.get("GRADING_SERVICE_URL", "").strip()
     or "https://grade-service-xh1l.onrender.com"
 )
-RESULTS_SERVICE_URL = os.environ.get("RESULTS_SERVICE_URL", "")
+RESULTS_SERVICE_URL = (
+    os.environ.get("RESULTS_SERVICE_URL", "").strip()
+    or "https://result-service-6qo1.onrender.com"
+)
 GATEWAY_INTERNAL_SECRET = os.environ.get("GATEWAY_INTERNAL_SECRET", "")
 
 AUTH_RATE_LIMIT_REQUESTS = int(os.environ.get("AUTH_RATE_LIMIT_REQUESTS", "15"))
