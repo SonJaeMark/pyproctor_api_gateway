@@ -54,4 +54,16 @@ urlpatterns = [
         {"service_key": "results", "subpath": ""},
         name="gateway-results-root",
     ),
+        path(
+        "api/v1/exam/<path:subpath>",
+        views.route_to_service,
+        {"service_key": "exam"},
+        name="gateway-exam-subpath",
+    ),
+    path(
+        "api/v1/exam",
+        views.route_to_service,
+        {"service_key": "exam", "subpath": ""},
+        name="gateway-exam-root",
+    ),
 ]

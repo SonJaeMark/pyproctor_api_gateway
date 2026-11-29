@@ -105,10 +105,14 @@ JWT_SECRET = os.environ.get("JWT_SECRET", "")
 JWT_ALGORITHM = os.environ.get("JWT_ALGORITHM", "HS256")
 JWT_ISSUER = os.environ.get("JWT_ISSUER", "pyproctor-auth-service")
 
-AUTH_SERVICE_URL = os.environ.get(
-    "AUTH_SERVICE_URL", "https://auth-service-33w4.onrender.com"
+AUTH_SERVICE_URL = (
+    os.environ.get("AUTH_SERVICE_URL", "").strip()
+    or "https://auth-service-33w4.onrender.com"
 )
-EXAM_SERVICE_URL = os.environ.get("EXAM_SERVICE_URL", "")
+EXAM_SERVICE_URL = (
+    os.environ.get("EXAM_SERVICE_URL", "").strip()
+    or "https://exam-service-v2.onrender.com"
+)
 GRADING_SERVICE_URL = (
     os.environ.get("GRADING_SERVICE_URL", "").strip()
     or "https://grade-service-xh1l.onrender.com"

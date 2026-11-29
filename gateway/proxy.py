@@ -41,7 +41,9 @@ def get_or_create_request_id(request) -> str:
     return str(uuid.uuid4())
 
 
-def forward_request(request, service_key: str, identity=None) -> HttpResponse:
+def forward_request(
+    request, service_key: str, identity=None, upstream_path: str | None = None
+) -> HttpResponse:
     service_urls = get_service_urls()
     base_url = service_urls.get(service_key, "")
     if not base_url:
@@ -55,7 +57,7 @@ def forward_request(request, service_key: str, identity=None) -> HttpResponse:
         return JsonResponse({"error": "Request payload too large"}, status=413)
 
     request_id = get_or_create_request_id(request)
-    target_url = f"{base_url}{request.path}"
+    target_url = f"{base_url}{upstream_path or request.path}"
     if request.META.get("QUERY_STRING"):
         target_url = f"{target_url}?{request.META['QUERY_STRING']}"
 

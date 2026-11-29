@@ -1,6 +1,6 @@
 # gateway/views.py
-# Add to gateway/views.py
 import hmac
+import re
 from datetime import UTC, datetime
 
 from django.conf import settings
@@ -13,13 +13,30 @@ from .probe import run_health_checks, wake_microservices
 from .proxy import aggregated_health_response, forward_request, get_or_create_request_id
 from .ratelimit import is_auth_rate_limited
 
+# The exam service mounts everything under /api/v1/exam (singular). The gateway
+# also accepts /api/v1/exams (plural) and rewrites it before proxying.
+UPSTREAM_PATH_REWRITES = {
+    "exam": (re.compile(r"^/api/v1/exams(?=/|$)"), "/api/v1/exam"),
+}
+
+
+def _upstream_path(request, service_key: str) -> str:
+    rule = UPSTREAM_PATH_REWRITES.get(service_key)
+    if rule is None:
+        return request.path
+    pattern, replacement = rule
+    return pattern.sub(replacement, request.path, count=1)
+
 
 def _authorize_ops_request(request) -> tuple[bool, str]:
     configured_token = getattr(settings, "OPS_WAKE_TOKEN", "")
     if not configured_token:
         return True, ""
     provided_token = request.headers.get("X-Ops-Token", "")
-    if hmac.compare_digest(provided_token, configured_token):
+    # Compare as bytes: compare_digest raises TypeError on non-ASCII str.
+    if hmac.compare_digest(
+        provided_token.encode("utf-8"), configured_token.encode("utf-8")
+    ):
         return True, ""
     return False, "Unauthorized: invalid or missing X-Ops-Token"
 
@@ -93,4 +110,9 @@ def route_to_service(request, service_key: str, subpath: str = ""):
         resp["X-Request-ID"] = request_id
         return resp
 
-    return forward_request(request, service_key=service_key, identity=identity)
+    return forward_request(
+        request,
+        service_key=service_key,
+        identity=identity,
+        upstream_path=_upstream_path(request, service_key),
+    )
