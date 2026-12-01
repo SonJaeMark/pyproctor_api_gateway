@@ -60,7 +60,11 @@ def verify_jwt(token: str) -> VerifiedIdentity:
         raise GatewayAuthError("Token has expired", status_code=401) from exc
     except jwt.InvalidTokenError as exc:
         raise GatewayAuthError("Invalid authentication token", status_code=401) from exc
-
+    except jwt.InvalidTokenError as exc:
+        raise GatewayAuthError(
+            f"Invalid authentication token ({type(exc).__name__})", status_code=401
+        ) from exc
+    
     user_id = str(
         payload.get("sub") or payload.get("userId") or payload.get("user_id") or ""
     ).strip()
