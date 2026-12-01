@@ -1,6 +1,6 @@
 from dataclasses import dataclass
+from importlib import import_module
 
-import jwt
 from django.conf import settings
 
 SPOOFABLE_HEADERS = {
@@ -36,6 +36,7 @@ def extract_bearer_token(request) -> str | None:
 
 
 def verify_jwt(token: str) -> VerifiedIdentity:
+    jwt = import_module("jwt")
     secret = getattr(settings, "JWT_SECRET", "")
     if not secret:
         raise GatewayAuthError(
