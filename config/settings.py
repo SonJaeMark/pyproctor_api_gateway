@@ -119,7 +119,7 @@ GRADING_SERVICE_URL = (
 )
 RESULTS_SERVICE_URL = (
     os.environ.get("RESULTS_SERVICE_URL", "").strip()
-    or "https://result-service-6qo1.onrender.com"
+    or "https://result-service-main.onrender.com"
 )
 GATEWAY_INTERNAL_SECRET = os.environ.get("GATEWAY_INTERNAL_SECRET", "")
 
