@@ -24,8 +24,6 @@ def get_service_urls() -> dict[str, str]:
     return {
         "auth": (getattr(settings, "AUTH_SERVICE_URL", "") or "").rstrip("/"),
         "exam": (getattr(settings, "EXAM_SERVICE_URL", "") or "").rstrip("/"),
-        "grading": (getattr(settings, "GRADING_SERVICE_URL", "") or "").rstrip("/"),
-        "results": (getattr(settings, "RESULTS_SERVICE_URL", "") or "").rstrip("/"),
     }
 
 
@@ -136,8 +134,6 @@ def aggregated_health_response() -> JsonResponse:
     services_status = {
         "auth": probe_service_health(urls["auth"]),
         "exam": probe_service_health(urls["exam"]),
-        "grading": probe_service_health(urls["grading"]),
-        "results": probe_service_health(urls["results"]),
     }
 
     # Gateway is UP; mark HTTP 200 unless auth is DOWN when configured

@@ -31,30 +31,6 @@ urlpatterns = [
         name="gateway-exams-root",
     ),
     path(
-        "api/v1/grading/<path:subpath>",
-        views.route_to_service,
-        {"service_key": "grading"},
-        name="gateway-grading-subpath",
-    ),
-    path(
-        "api/v1/grading",
-        views.route_to_service,
-        {"service_key": "grading", "subpath": ""},
-        name="gateway-grading-root",
-    ),
-    path(
-        "api/v1/results/<path:subpath>",
-        views.route_to_service,
-        {"service_key": "results"},
-        name="gateway-results-subpath",
-    ),
-    path(
-        "api/v1/results",
-        views.route_to_service,
-        {"service_key": "results", "subpath": ""},
-        name="gateway-results-root",
-    ),
-        path(
         "api/v1/exam/<path:subpath>",
         views.route_to_service,
         {"service_key": "exam"},
@@ -65,5 +41,17 @@ urlpatterns = [
         views.route_to_service,
         {"service_key": "exam", "subpath": ""},
         name="gateway-exam-root",
+    ),
+    path(
+        "api/v2/exam/<path:subpath>",
+        views.route_to_service,
+        {"service_key": "exam"},
+        name="gateway-v2-exam-subpath",
+    ),
+    path(
+        "api/v2/exam",
+        views.route_to_service,
+        {"service_key": "exam", "subpath": ""},
+        name="gateway-v2-exam-root",
     ),
 ]

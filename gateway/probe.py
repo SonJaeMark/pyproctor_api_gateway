@@ -10,10 +10,7 @@ def get_configured_services() -> dict[str, str]:
     return {
         "auth": (getattr(settings, "AUTH_SERVICE_URL", "") or "").rstrip("/"),
         "exam": (getattr(settings, "EXAM_SERVICE_URL", "") or "").rstrip("/"),
-        "grading": (getattr(settings, "GRADING_SERVICE_URL", "") or "").rstrip("/"),
-        "results": (getattr(settings, "RESULTS_SERVICE_URL", "") or "").rstrip("/"),
     }
-
 
 def _probe_single_health(service_name: str, base_url: str, timeout: float) -> dict:
     if not base_url:

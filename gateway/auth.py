@@ -10,7 +10,19 @@ SPOOFABLE_HEADERS = {
     "HTTP_X_GATEWAY_AUTH",
 }
 
-GRADING_ALLOWED_ROLES = {"INSTRUCTOR", "SYSTEM", "INTERNAL_SERVICE", "ADMIN"}
+def authorize_route(request, service_key: str) -> VerifiedIdentity | None:
+    """
+    - auth: public (rate-limited at gateway)
+    - exam: requires a valid JWT (roles are enforced by the exam service)
+    """
+    if service_key == "auth":
+        return None
+
+    token = extract_bearer_token(request)
+    if not token:
+        raise GatewayAuthError("Missing Bearer token", status_code=401)
+
+    return verify_jwt(token)
 
 
 class GatewayAuthError(Exception):
