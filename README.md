@@ -1,250 +1,1003 @@
 # PyProctor API Gateway
 
-A Django-based API gateway for routing client requests to the authentication,
-exam, grading, and results microservices. The gateway verifies JWTs, applies
-route-specific authorization, rate limits authentication traffic, and forwards
-trusted request metadata to upstream services.
+A Django-based API gateway that sits in front of the PyProctor **Auth Service**
+and **Exam Service**. Clients (the student web portal, the student mobile app,
+and the instructor/admin desktop app) talk only to the gateway. The gateway
+verifies JWTs, rate limits authentication traffic, forwards trusted request
+metadata, and proxies requests to the upstream services.
+
+- [Base URL](#base-url)
+- [Quick start (typical flow)](#quick-start-typical-flow)
+- [Conventions](#conventions)
+- [Gateway endpoints](#gateway-endpoints)
+- [Auth Service API](#auth-service-api)
+- [Exam Service API (v1)](#exam-service-api-v1)
+- [Exam Service API (v2: grading and results)](#exam-service-api-v2-grading-and-results)
+- [Security features](#security-features)
+- [Configuration](#configuration)
+- [Local development and deployment](#local-development-and-deployment)
+- [Notes and current limitations](#notes-and-current-limitations)
+
+---
 
 ## Base URL
 
-All versioned endpoints are relative to the gateway base URL:
+All endpoints are relative to the gateway host:
 
 ```text
-https://<gateway-host>
+https://pyproctor-anti-cheat.onrender.com
 ```
 
-For local development, the gateway is available at `http://localhost:8000`.
+For local development use `http://localhost:8000`.
 
-## Endpoints
+The examples below assume:
 
-### Liveness
-
-| Method | Endpoint | Authentication | Description |
-| --- | --- | --- | --- |
-| `GET` | `/health` | None | Returns gateway liveness only; does not check upstream services. |
-| `GET` | `/api/v1/health` | None | Checks every configured upstream service. |
-| `GET` | `/check_microservice` | Ops token, if configured | Detailed concurrent health report for every configured service. |
-| `GET`, `POST` | `/wake` | Ops token, if configured | Wakes upstream services by probing their `/health` endpoints. |
-| `GET`, `POST` | `/api/v1/wake` | Ops token, if configured | API-prefixed wake endpoint. |
-
-Example liveness response:
-
-```json
-{
-  "gateway": "UP",
-  "timestamp": "2026-11-25T00:07:49Z"
-}
+```bash
+export GATEWAY=https://pyproctor-anti-cheat.onrender.com
 ```
 
-Example system-health response:
+> Services run on Render's free tier and can take 30 seconds or more to wake up.
+> Use [`/wake`](#get--post-wake) before a demo, and use generous client timeouts.
 
-```json
-{
-  "gateway": "UP",
-  "services": {
-    "auth": "UP",
-    "exam": "UP",
-    "grading": "UP",
-    "results": "UP"
-  },
-  "timestamp": "2026-11-25T00:07:49Z"
-}
+## Quick start (typical flow)
+
+1. **Admin creates accounts**: `POST /api/v1/auth/register` (admin token required).
+2. **Everyone signs in**: `POST /api/v1/auth/login` returns an access token and a refresh token.
+3. **Instructor creates an exam**: `POST /api/v1/exam` with `"status": "ACTIVE"` and the students' IDs in `specificStudentId`.
+4. **Instructor adds questions**: `POST /api/v1/exam/{examId}/questions`.
+5. **Student lists exams**: `GET /api/v1/exam`.
+6. **Student starts the exam**: `POST /api/v1/exam/{examId}/sessions/start`, then loads the paper with `GET /api/v1/exam/{examId}/questions`.
+7. **Student submits**: `POST /api/v1/exam/sessions/{attemptId}/submit`. The exam is auto-graded on submit.
+8. **Results**: students use `GET /api/v2/exam/results/me`; instructors use `GET /api/v2/exam/{examId}/results`.
+
+```bash
+# 1) Log in
+curl -s -X POST "$GATEWAY/api/v1/auth/login" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"jb.delacruz@ntc.edu.ph","password":"********"}'
+
+# 2) Call a protected route with the access token
+curl -s "$GATEWAY/api/v1/exam" -H "Authorization: Bearer <accessToken>"
 ```
 
-Service values are `UP`, `DOWN`, or `NOT_CONFIGURED`. `/api/v1/health` returns
-`503` when a configured service is unavailable.
+---
 
-`/check_microservice` and the wake endpoints return detailed status objects,
-including service name, HTTP status, latency, and probed URL. `/check_microservice`
-returns `503` when any configured service is unhealthy. Wake requests return
-`202` until all configured services are healthy and `200` once they are.
+## Conventions
 
-### Authentication service
+### Authentication
 
-| Method | Endpoint | Authentication | Description |
-| --- | --- | --- | --- |
-| Any | `/api/v1/auth` | None | Proxies to the authentication service root. |
-| Any | `/api/v1/auth/<subpath>` | None at the gateway | Proxies the path and query string to the upstream authentication service. |
-
-The authentication endpoints are public at the gateway. Authentication
-operations that require a token must be implemented and enforced by the
-authentication service, for example protected `/me` or `/logout` routes.
-
-### Exam service
-
-| Method | Endpoint | Authentication | Description |
-| --- | --- | --- | --- |
-| Any | `/api/v1/exams` | Bearer JWT | Proxies to the exam service root. |
-| Any | `/api/v1/exams/<subpath>` | Bearer JWT | Proxies the path and query string to the exam service. |
-
-### Grading service
-
-| Method | Endpoint | Authentication | Description |
-| --- | --- | --- | --- |
-| Any | `/api/v1/grading` | Bearer JWT with an allowed role | Proxies to the grading service root. |
-| Any | `/api/v1/grading/<subpath>` | Bearer JWT with an allowed role | Proxies the path and query string to the grading service. |
-
-Allowed grading roles are `INSTRUCTOR`, `SYSTEM`, `INTERNAL_SERVICE`, and
-`ADMIN`.
-
-### Results service
-
-| Method | Endpoint | Authentication | Description |
-| --- | --- | --- | --- |
-| Any | `/api/v1/results` | Bearer JWT | Proxies to the results service root. |
-| Any | `/api/v1/results/<subpath>` | Bearer JWT | Proxies the path and query string to the results service. |
-
-## Request authentication
-
-Protected routes use an HTTP Bearer token:
+Protected routes use an HTTP Bearer token issued by the Auth Service:
 
 ```http
-Authorization: Bearer <jwt>
+Authorization: Bearer <accessToken>
 ```
 
-The gateway validates:
+Access tokens are valid for `ACCESS_TOKEN_TTL_SECONDS` (default 1 hour). Use the
+refresh token (7 days by default) to get a new access token.
 
-- the configured signing secret;
-- the configured HMAC algorithm, defaulting to `HS256`;
-- the required `exp` and `sub` claims;
-- an optional configured issuer;
-- the grading route role, where applicable.
+### Roles
 
-The subject can come from `sub`, `userId`, or `user_id`. The gateway maps the
-JWT subject, role, and email to trusted downstream headers.
-
-Common authentication responses:
-
-| Status | Meaning |
+| Role | Meaning |
 | --- | --- |
-| `401` | Missing, expired, or invalid token; missing subject claim. |
-| `403` | Valid token without a grading-authorized role. |
-| `500` | JWT verification is not configured. |
+| `STUDENT` | Takes exams and views their own results. |
+| `INSTRUCTOR` | Creates exams and questions and reviews results for their own exams. |
+| `ADMIN` | Creates accounts, manages users, and has access to every exam. |
 
-## Security features
+### Content type
 
-### JWT verification
+Send JSON bodies with `Content-Type: application/json`. Responses are JSON unless
+noted (the CSV export returns `text/csv`).
 
-JWT validation is performed by PyJWT before protected requests reach an
-upstream service. The gateway must share `JWT_SECRET` with the issuing
-authentication service. Set `JWT_ISSUER` to the issuer expected in the token.
+### Errors
 
-### Trusted identity propagation
+Auth and Exam Service errors use this shape:
 
-For a successfully authorized protected request, the gateway adds:
-
-```text
-X-User-Id: <subject>
-X-User-Role: <role>
-X-User-Email: <email, if present>
-X-Gateway-Secret: <GATEWAY_INTERNAL_SECRET, if configured>
-X-Forwarded-By: pyproctor-api-gateway
-X-Request-ID: <request id>
+```json
+{ "error": "Human-readable message" }
 ```
 
-On protected routes, `X-User-*` values are set only from the verified JWT,
-overwriting matching client-supplied values. The auth route is public and does
-not add a verified identity; downstream auth services must ignore untrusted
-identity headers and enforce their own authorization.
+Errors generated by the gateway itself include a request ID:
 
-Downstream services should validate `X-Gateway-Secret` or otherwise restrict
-network access so that clients cannot bypass the gateway and supply spoofed
-identity headers directly.
+```json
+{ "error": "Upstream service 'exam' timed out", "requestId": "3f1c2e0a-..." }
+```
 
-### Authentication rate limiting
+### Request IDs
 
-Requests under `/api/v1/auth` are limited by client IP. The default limit is
-15 requests per 60-second window.
+Every response has an `X-Request-ID` header. If the client sends a safe
+`X-Request-ID` (letters, digits, `-` or `_`, at most 64 characters) it is reused;
+otherwise the gateway generates a UUID. The same ID is forwarded upstream.
 
-The response for a limited request is:
+### Path aliases
+
+`/api/v1/exams` is accepted as an alias for `/api/v1/exam` and is rewritten
+before proxying. For example `/api/v1/exams/sessions/{attemptId}/submit` is
+forwarded to `/api/v1/exam/sessions/{attemptId}/submit`. Both forms are
+equivalent. This document uses the singular form.
+
+---
+
+## Gateway endpoints
+
+### Routing table
+
+| Gateway path | Upstream | Gateway authentication |
+| --- | --- | --- |
+| `/health` | Gateway only | None |
+| `/api/v1/health` | Gateway + probes Auth and Exam | None |
+| `/check_microservice` | Gateway + probes Auth and Exam | `X-Ops-Token`, if configured |
+| `/wake`, `/api/v1/wake` | Gateway + probes Auth and Exam | `X-Ops-Token`, if configured |
+| `/api/v1/auth` and `/api/v1/auth/<subpath>` | Auth Service | None (rate limited) |
+| `/api/v1/exam`, `/api/v1/exams` and `/<subpath>` | Exam Service | Bearer JWT |
+| `/api/v2/exam` and `/api/v2/exam/<subpath>` | Exam Service | Bearer JWT |
+
+Proxied routes accept any HTTP method. The path and query string are forwarded
+unchanged (apart from the `/api/v1/exams` rewrite).
+
+### `GET /health`
+
+Gateway liveness only. It does not check upstream services.
+
+```json
+{ "gateway": "UP", "timestamp": "2026-12-13T02:15:00Z" }
+```
+
+### `GET /api/v1/health`
+
+Probes each configured upstream (`/health`, then `/api/v1/health`, 3 second
+timeout each).
 
 ```json
 {
-  "error": "Too many authentication requests. Please try again later.",
-  "retryAfter": 60,
-  "requestId": "..."
+  "gateway": "UP",
+  "services": { "auth": "UP", "exam": "UP" },
+  "timestamp": "2026-12-13T02:15:00Z"
 }
 ```
 
-It includes HTTP `429` and a `Retry-After` header.
+Service values are `UP`, `DOWN` or `NOT_CONFIGURED`. Returns `200`, or `503` if
+a configured service is down.
 
-Rate limiting uses Django's configured cache. The default local cache is
-process-local (`LocMemCache`), so deployments with multiple workers or instances
-should use a shared cache backend for consistent limits.
+### `GET /check_microservice`
 
-### Operations protection
+Detailed concurrent health report. Requires `X-Ops-Token` when `OPS_WAKE_TOKEN`
+is set.
 
-`/check_microservice`, `/wake`, and `/api/v1/wake` require
-`X-Ops-Token` when `OPS_WAKE_TOKEN` is configured:
+```json
+{
+  "gateway": "UP",
+  "allHealthy": false,
+  "services": {
+    "auth": {
+      "service": "auth",
+      "status": "UP",
+      "httpStatus": 200,
+      "latencyMs": 142.3,
+      "url": "https://auth-service-33w4.onrender.com/health"
+    },
+    "exam": {
+      "service": "exam",
+      "status": "WAKING_OR_TIMEOUT",
+      "httpStatus": null,
+      "latencyMs": 5001.2,
+      "url": "https://exam-service-v2.onrender.com/health"
+    }
+  },
+  "timestamp": "2026-12-13T02:15:00Z"
+}
+```
+
+Per-service `status` is one of `UP`, `UNHEALTHY` (non-2xx), `WAKING_OR_TIMEOUT`,
+`DOWN`, or `NOT_CONFIGURED`. Returns `200` when `allHealthy` is true, otherwise
+`503`.
+
+### `GET | POST /wake`
+
+Also available as `/api/v1/wake`. Sends concurrent `/health` requests to wake
+sleeping Render services, using the longer `WAKE_TIMEOUT_SECONDS`. The response
+has the same shape as `/check_microservice` plus `"action": "wake"`. Returns
+`200` once every configured service is healthy, otherwise `202` (call it again).
+
+### Ops token
+
+When `OPS_WAKE_TOKEN` is set, `/check_microservice`, `/wake` and `/api/v1/wake`
+require:
 
 ```http
 X-Ops-Token: <operations-token>
 ```
 
-The token comparison uses constant-time HMAC comparison. A missing or incorrect
-token returns `401`.
+A missing or wrong token returns `401`:
 
-If `OPS_WAKE_TOKEN` is empty, operations endpoints are intentionally open.
-Configure the token in production.
+```json
+{ "error": "Unauthorized: invalid or missing X-Ops-Token" }
+```
 
-### Request limits and upstream safety
+If `OPS_WAKE_TOKEN` is empty these endpoints are open. Set it in production.
 
-- Request bodies are limited to 2 MiB by default.
-- Oversized bodies return `413` with `Request payload too large`.
-- Upstream HTTP calls have a 10-second timeout by default.
-- Upstream timeouts return `504`; connection/request failures return `502`.
-- Redirect following is disabled for upstream requests.
-- Hop-by-hop and host headers are not forwarded.
-- Incoming `X-Request-ID` values are accepted only when safe and at most 64
-  characters; otherwise the gateway generates a UUID.
+### Gateway error responses
 
-Every forwarded or gateway-generated error includes `X-Request-ID`, and
-gateway-originated JSON responses include `requestId` where applicable.
+| Status | When | Body |
+| --- | --- | --- |
+| `401` | Missing, invalid or expired token, or token without a subject | `{"error": "...", "requestId": "..."}` |
+| `413` | Request body larger than `MAX_BODY_BYTES` | `{"error": "Request payload too large"}` |
+| `429` | Auth rate limit exceeded | see [Rate limiting](#authentication-rate-limiting) |
+| `500` | `JWT_SECRET` is not configured on the gateway | `{"error": "JWT verification is not configured on gateway", ...}` |
+| `502` | Upstream unreachable | `{"error": "Upstream service '<name>' unavailable", ...}` |
+| `503` | Upstream URL not configured | `{"error": "Upstream service '<name>' is not configured"}` |
+| `504` | Upstream took longer than `UPSTREAM_TIMEOUT_SECONDS` | `{"error": "Upstream service '<name>' timed out", ...}` |
 
-### Transport and application hardening
+Status codes and bodies produced by the upstream services are passed through
+unchanged.
 
-Production settings (`DEBUG=0`) enable SSL redirect, secure cookies, HSTS,
-content type sniffing protection, and clickjacking protection. Production
-deployments should keep Django debug disabled and restrict `ALLOWED_HOSTS`.
+---
 
-The route proxy is CSRF-exempt because it is designed as a stateless API
-gateway. Bearer JWT authentication or the public-auth-route policy provides
-route protection instead of Django session CSRF checks.
+## Auth Service API
+
+Base path: `/api/v1/auth`. These routes are **public at the gateway** (no JWT
+check, but rate limited). Routes that need a token validate it inside the Auth
+Service, so send the `Authorization` header as usual.
+
+| Method | Endpoint | Auth | Description |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/auth/register` | Admin | Create a student or instructor account. |
+| `POST` | `/api/v1/auth/login` | None | Sign in with email and password. |
+| `POST` | `/api/v1/auth/refresh` | None (refresh token in body) | Get a new access token. |
+| `POST` | `/api/v1/auth/logout` | Bearer | Revoke a refresh token. |
+| `GET` | `/api/v1/auth/me` | Bearer | Current user profile. |
+| `GET` | `/api/v1/auth/users` | Admin | List users (filter, search, paginate). |
+| `PATCH` | `/api/v1/auth/users/{userId}/status` | Admin | Activate or deactivate a user. |
+
+Admin accounts cannot be created through the API. Use the management command on
+the Auth Service:
+
+```bash
+python manage.py create_admin --email admin@ntc.edu.ph --full-name "Ada Admin"
+```
+
+### `POST /api/v1/auth/login`
+
+```json
+{ "email": "424001234@ntc.edu.ph", "password": "********" }
+```
+
+`200`:
+
+```json
+{
+  "accessToken": "<jwt>",
+  "refreshToken": "<opaque token>",
+  "tokenType": "Bearer",
+  "expiresIn": 3600
+}
+```
+
+Errors: `400` invalid JSON, `401` `Invalid credentials` (also returned for
+inactive accounts).
+
+**Access token claims**
+
+| Claim | Description |
+| --- | --- |
+| `iss` | Issuer (`pyproctor-auth-service` by default). |
+| `sub` | The user's `userCode` (for example `usr_1a2b3c4d`). |
+| `uid` | The user's internal UUID. |
+| `email`, `role` | Email address and role. |
+| `iat`, `exp` | Issued-at and expiry (Unix seconds). |
+| `studentId`, `yearLevel` | Students only. `studentId` is the school ID (for example `424001234`). |
+
+### `POST /api/v1/auth/refresh`
+
+```json
+{ "refreshToken": "<refresh token from login>" }
+```
+
+`200`: `{ "accessToken": "<jwt>", "expiresIn": 3600 }`.
+Errors: `400` `refreshToken is required`, `401` `Invalid or expired refresh token`.
+
+### `POST /api/v1/auth/logout`
+
+Requires a Bearer token. The body is optional; send the refresh token to revoke it.
+
+```json
+{ "refreshToken": "<refresh token>" }
+```
+
+Returns `204` with no body. `401` if the access token is invalid.
+
+### `GET /api/v1/auth/me`
+
+`200`:
+
+```json
+{
+  "userId": "usr_1a2b3c4d",
+  "email": "424001234@ntc.edu.ph",
+  "fullName": "Juan Boni Dela Cruz",
+  "role": "STUDENT"
+}
+```
+
+`userId` is the user code (the same value as the token's `sub`).
+
+### `POST /api/v1/auth/register` (admin)
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `role` | string | Yes | `STUDENT` or `INSTRUCTOR`. |
+| `password` | string | Yes | |
+| `firstName` | string | Yes | |
+| `lastName` | string | Yes | |
+| `middleName` | string | Instructors only | Used for the instructor email. Optional for students. |
+| `block` | integer | No | Students. Whole number, 1 or more. |
+| `program` | string | No | Students. |
+| `yearLevel` | integer | No | Students. |
+| `subjects` | string[] | No | Instructors. |
+
+Emails and student IDs are generated by the server:
+
+- **Students**: ID counts up from `424001234` (max `424009999`); email is `<studentId>@ntc.edu.ph`.
+- **Instructors**: email is `<first initial><middle initial>.<lastname>@ntc.edu.ph` (for example `jb.delacruz@ntc.edu.ph`), with a number added if taken.
+
+```json
+{
+  "role": "STUDENT",
+  "password": "StrongPassword123!",
+  "firstName": "Juan",
+  "middleName": "Boni",
+  "lastName": "Dela Cruz",
+  "program": "BSIT",
+  "yearLevel": 3,
+  "block": 2
+}
+```
+
+`201`:
+
+```json
+{
+  "userId": "usr_1a2b3c4d",
+  "email": "424001234@ntc.edu.ph",
+  "fullName": "Juan Boni Dela Cruz",
+  "role": "STUDENT",
+  "createdAt": "2026-12-13T02:15:00Z",
+  "studentId": "424001234",
+  "block": 2
+}
+```
+
+Errors: `400` validation (`role must be STUDENT or INSTRUCTOR`,
+`password, firstName and lastName are required`,
+`middleName is required for instructors`, invalid `block`), `401`
+`Unauthorized`, `403` `Forbidden: admin only`, `409` student ID range exhausted
+or a unique account could not be generated.
+
+### `GET /api/v1/auth/users` (admin)
+
+| Query | Description |
+| --- | --- |
+| `role` | `STUDENT`, `INSTRUCTOR` or `ADMIN`. |
+| `isActive` | `true` or `false`. |
+| `search` | Matches email, full name, or student ID (case-insensitive). |
+| `page` | Page number, default `1`. |
+| `pageSize` | Default `20`, maximum `100`. |
+
+`200`:
+
+```json
+{
+  "count": 42,
+  "page": 1,
+  "pageSize": 20,
+  "results": [
+    {
+      "userId": "usr_1a2b3c4d",
+      "email": "424001234@ntc.edu.ph",
+      "fullName": "Juan Boni Dela Cruz",
+      "role": "STUDENT",
+      "isActive": true,
+      "createdAt": "2026-12-13T02:15:00Z",
+      "updatedAt": "2026-12-13T02:15:00Z",
+      "studentId": "424001234",
+      "program": "BSIT",
+      "yearLevel": 3,
+      "block": 2
+    }
+  ]
+}
+```
+
+The student-only fields (`studentId`, `program`, `yearLevel`, `block`) appear
+only for students. Invalid filters or paging values return `400`.
+
+### `PATCH /api/v1/auth/users/{userId}/status` (admin)
+
+`{userId}` is the user code (for example `usr_1a2b3c4d`).
+
+```json
+{ "isActive": false }
+```
+
+`200` returns the updated user object. Deactivating a user also revokes all of
+their refresh tokens. Errors: `400` body must be `{"isActive": true|false}`,
+`404` `User not found`, `409` `You cannot deactivate your own account`.
+
+> A deactivated user's existing access token still passes the gateway until it
+> expires. Auth Service routes such as `/me` reject it immediately.
+
+---
+
+## Exam Service API (v1)
+
+Base path: `/api/v1/exam` (alias `/api/v1/exams`). Every route requires a Bearer
+JWT. The gateway verifies it, and the Exam Service verifies it again and enforces
+roles.
+
+| Method | Endpoint | Roles | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/exam` | All | List exams visible to the caller. |
+| `POST` | `/api/v1/exam` | Instructor, Admin | Create an exam. |
+| `GET` | `/api/v1/exam/{examId}/questions` | All | Get the question paper. |
+| `POST` | `/api/v1/exam/{examId}/questions` | Instructor (owner), Admin | Add a question. |
+| `POST` | `/api/v1/exam/{examId}/sessions/start` | All | Start or resume an attempt. |
+| `PATCH` | `/api/v1/exam/sessions/{attemptId}/autosave` | Student, Admin | Save answers and remaining time. |
+| `POST` | `/api/v1/exam/sessions/{attemptId}/submit` | Student, Admin | Submit and auto-grade. |
+| `GET` | `/api/v1/exam/sessions/{attemptId}` | All (scoped) | Saved answers for an attempt. |
+
+IDs are short prefixed strings: `exm_xxxxxx` (exam), `qst_xxxxxx` (question),
+`chc_xxxxxx` (choice), `att_xxxxxx` (attempt).
+
+### `GET /api/v1/exam`
+
+What each role sees:
+
+- **Student**: exams that are not `PENDING` and whose `specificStudentId` list contains the student's `studentId`.
+- **Instructor**: their own exams (any status).
+- **Admin**: all exams.
+
+`200` is an array. Students also get their own attempt status per exam:
+
+```json
+[
+  {
+    "examId": "exm_a1b2c3",
+    "title": "Midterm Examination - Distributed Systems",
+    "duration": 60,
+    "startTime": "2026-12-14T01:00:00Z",
+    "endTime": "2026-12-30T03:00:00Z",
+    "attemptId": "att_9f8e7d",
+    "attemptStatus": "IN_PROGRESS"
+  }
+]
+```
+
+`attemptId` and `attemptStatus` (`null`, `IN_PROGRESS`, `PAUSED` or `SUBMITTED`)
+are included for students only.
+
+### `POST /api/v1/exam`
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `title` | string | Yes | Up to 255 characters. |
+| `duration` | integer | Yes | Minutes, 1 or more. |
+| `description`, `instruction` | string | No | |
+| `term`, `year`, `item` | integer | No | `item` is the number of items. |
+| `passingScore` | integer | No | Percent, 0 to 100. Defaults to the service's `DEFAULT_PASSING_PERCENT` (75). |
+| `startTime`, `endTime` | string | No | ISO 8601 **with timezone** (for example `2026-12-14T01:00:00Z`). `endTime` must be after `startTime`. |
+| `status` | string | No | `PENDING` (default), `ACTIVE` or `CLOSED`. Students only see non-`PENDING` exams. |
+| `block`, `yearLevel` | integer[] | No | Stored on the exam. |
+| `specificStudentId` | string[] | No | Student IDs (for example `"424001234"`) who can see and take the exam. |
+| `instructorId` | string | No | Instructors may only use their own user ID (or omit it). Admins may assign any instructor. |
+
+```json
+{
+  "title": "Midterm Examination - Distributed Systems",
+  "description": "Covers microservices and API gateways.",
+  "instruction": "Answer all questions.",
+  "term": 1,
+  "year": 2026,
+  "duration": 60,
+  "passingScore": 75,
+  "item": 100,
+  "startTime": "2026-12-14T01:00:00Z",
+  "endTime": "2026-12-30T03:00:00Z",
+  "status": "ACTIVE",
+  "block": [1, 2, 3],
+  "yearLevel": [3],
+  "specificStudentId": ["424001234", "424001235"]
+}
+```
+
+`201`:
+
+```json
+{
+  "examId": "exm_a1b2c3",
+  "title": "Midterm Examination - Distributed Systems",
+  "createdAt": "2026-12-13T02:15:00Z",
+  "status": "ACTIVE"
+}
+```
+
+Errors: `400` validation, `403` `Forbidden` (students) or
+`instructorId must be your own user id`.
+
+### `POST /api/v1/exam/{examId}/questions`
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `questionText` | string | Yes | |
+| `questionType` | string | Yes | `MULTIPLE_CHOICE`, `TRUE_FALSE`, `IDENTIFICATION` or `ESSAY`. |
+| `orderNumber` | integer | No | 1 or more, unique per exam. Defaults to the next number. |
+| `points` | number | No | Greater than 0 and below 10000. Default `1`. |
+| `choices` | object[] | Choice types | Required for `MULTIPLE_CHOICE` and `TRUE_FALSE` (at least 2, **exactly one** with `isCorrect: true`). Not allowed for `IDENTIFICATION` and `ESSAY`. |
+| `choices[].choiceText` | string | Yes | |
+| `choices[].isCorrect` | boolean | Yes | |
+| `choices[].choiceId` | string | No | Up to 32 characters, unique. Generated if omitted. |
+| `correctAnswer` | string | `IDENTIFICATION` | The expected answer. Ignored for `ESSAY`. |
+
+```json
+{
+  "questionText": "Which protocol is stateless?",
+  "questionType": "MULTIPLE_CHOICE",
+  "orderNumber": 1,
+  "points": 2,
+  "choices": [
+    { "choiceText": "HTTP", "isCorrect": true },
+    { "choiceText": "FTP", "isCorrect": false }
+  ]
+}
+```
+
+`201`: `{ "questionId": "qst_ab12cd", "examId": "exm_a1b2c3", "orderNumber": 1 }`.
+Errors: `400` validation, `403` not the exam owner, `404` `Exam not found`, `409`
+`orderNumber or choiceId already exists for this exam`.
+
+### `GET /api/v1/exam/{examId}/questions`
+
+- **Students** must be assigned to the exam, the exam must not be `PENDING`, and they must have an `IN_PROGRESS` attempt. Otherwise: `404 Exam not found` or `403 Start the exam before viewing its questions`. Answer keys are never included.
+- **Instructors and admins** can read the paper of exams they own (admins: any). The answer key is included (`isCorrect`, `correctAnswer`).
+
+`200` (student view):
+
+```json
+{
+  "examId": "exm_a1b2c3",
+  "title": "Midterm Examination - Distributed Systems",
+  "instruction": "Answer all questions.",
+  "duration": 60,
+  "attemptId": "att_9f8e7d",
+  "timeRemaining": 3500,
+  "questions": [
+    {
+      "questionId": "qst_ab12cd",
+      "orderNumber": 1,
+      "questionText": "Which protocol is stateless?",
+      "questionType": "MULTIPLE_CHOICE",
+      "points": 2.0,
+      "choices": [
+        { "choiceId": "chc_111111", "choiceText": "HTTP" },
+        { "choiceId": "chc_222222", "choiceText": "FTP" }
+      ]
+    }
+  ]
+}
+```
+
+`attemptId` and `timeRemaining` are `null` for staff. Choice order is stable
+between requests, and `True` is always listed before `False`.
+
+### `POST /api/v1/exam/{examId}/sessions/start`
+
+Starts an attempt, or resumes the existing one.
+
+- **Students**: body is optional. If `studentId` is sent it must be the caller's own ID. The exam must be assigned to them and not `PENDING`.
+- **Staff**: `studentId` is required.
+
+```json
+{ "studentId": "usr_1a2b3c4d" }
+```
+
+| Status | Meaning |
+| --- | --- |
+| `201` | New attempt created. |
+| `200` | Existing in-progress attempt returned (resume). |
+| `404` | Exam not found, not assigned, or still `PENDING`. |
+| `409` | `This exam was already submitted`. |
+| `403` | Wrong `studentId`, or the exam is outside its window (see notes). |
+
+```json
+{
+  "attemptId": "att_9f8e7d",
+  "examId": "exm_a1b2c3",
+  "startedAt": "2026-12-14T01:05:00Z",
+  "timeRemaining": 3600,
+  "status": "IN_PROGRESS"
+}
+```
+
+`timeRemaining` (seconds) starts at `duration * 60`.
+
+### `PATCH /api/v1/exam/sessions/{attemptId}/autosave`
+
+Saves answers and the remaining time while the attempt is `IN_PROGRESS`.
+`timeRemaining` can only go down.
+
+```json
+{
+  "timeRemaining": 3500,
+  "answers": [
+    { "questionId": "qst_ab12cd", "selectedChoiceId": "chc_111111" },
+    { "questionId": "qst_ef34gh", "answerText": "Manila" }
+  ]
+}
+```
+
+`200`: `{ "attemptId": "att_9f8e7d", "savedAt": "...", "status": "IN_PROGRESS" }`.
+Errors: `400` (unknown question, choice from another question, `timeRemaining cannot
+increase`), `404` attempt not found (also returned for another student's attempt),
+`409` attempt is not `IN_PROGRESS`.
+
+### `POST /api/v1/exam/sessions/{attemptId}/submit`
+
+Final answers and `timeRemaining` are optional; if sent they are saved before the
+attempt is locked. The attempt is then auto-graded.
+
+```json
+{
+  "timeRemaining": 120,
+  "answers": [
+    { "questionId": "qst_ab12cd", "selectedChoiceId": "chc_111111" }
+  ]
+}
+```
+
+`200`:
+
+```json
+{
+  "attemptId": "att_9f8e7d",
+  "submittedAt": "2026-12-14T01:58:00Z",
+  "status": "SUBMITTED",
+  "gradingStatus": "PENDING_REVIEW"
+}
+```
+
+`gradingStatus` is `GRADED` when everything could be auto-graded, or
+`PENDING_REVIEW` when essays need an instructor. Errors: `400`, `404`, `409`
+`This exam was already submitted`.
+
+> The gateway stops waiting after `UPSTREAM_TIMEOUT_SECONDS`. A `504` on submit
+> does not mean the submission failed. Retry: if it was saved you get
+> `409 This exam was already submitted`, which clients should treat as success.
+
+### `GET /api/v1/exam/sessions/{attemptId}`
+
+Returns the saved answers for an attempt. Students can read only their own;
+instructors only attempts on exams they own; admins any.
+
+```json
+{
+  "attemptId": "att_9f8e7d",
+  "examId": "exm_a1b2c3",
+  "studentEmail": "424001234@ntc.edu.ph",
+  "status": "IN_PROGRESS",
+  "startedAt": "2026-12-14T01:05:00Z",
+  "submittedAt": null,
+  "timeRemaining": 3500,
+  "answers": [
+    {
+      "questionId": "qst_ab12cd",
+      "orderNumber": 1,
+      "questionText": "Which protocol is stateless?",
+      "questionType": "MULTIPLE_CHOICE",
+      "selectedChoiceId": "chc_111111",
+      "selectedChoiceText": "HTTP",
+      "answerText": ""
+    }
+  ]
+}
+```
+
+---
+
+## Exam Service API (v2: grading and results)
+
+Base path: `/api/v2/exam`. Same authentication as v1 (Bearer JWT). Grading and
+results are part of the Exam Service; there are no separate grading or results
+routes on the gateway.
+
+| Method | Endpoint | Roles | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/v2/exam/results/me` | Student | The student's submitted attempts and scores. |
+| `GET` | `/api/v2/exam/sessions/{attemptId}/result` | All (scoped) | Score and question-by-question breakdown. |
+| `GET` | `/api/v2/exam/{examId}/results` | Instructor, Admin | All submissions for an exam, with analytics. |
+| `GET` | `/api/v2/exam/{examId}/results/export` | Instructor, Admin | Results as CSV. |
+| `POST` | `/api/v2/exam/sessions/{attemptId}/check` | Instructor, Admin | Re-run auto-grading. |
+| `GET` | `/api/v2/exam/reviews` | Instructor, Admin | Answers waiting for manual grading (or already graded by hand). |
+| `PATCH` | `/api/v2/exam/sessions/{attemptId}/questions/{questionId}/grade` | Instructor, Admin | Manually grade one answer. |
+
+### How grading works
+
+- `MULTIPLE_CHOICE` and `TRUE_FALSE` are correct when the selected choice is the correct one.
+- `IDENTIFICATION` compares the answer to `correctAnswer` ignoring case and extra whitespace.
+- `ESSAY` answers need manual review. An empty essay scores 0.
+- An attempt is `PENDING_REVIEW` until every essay is graded, then `GRADED`. `passed` stays `null` until `GRADED`.
+- The pass mark is the exam's `passingScore` percent, or 75% if none was set.
+- Manual grades survive a re-check.
+
+### Attempt summary object
+
+Most results endpoints return this shape:
+
+```json
+{
+  "attemptId": "att_9f8e7d",
+  "examId": "exm_a1b2c3",
+  "examTitle": "Midterm Examination - Distributed Systems",
+  "studentId": "usr_1a2b3c4d",
+  "gradingStatus": "GRADED",
+  "passingPercent": 75,
+  "submittedAt": "2026-12-14T01:58:00Z",
+  "timeUsedSeconds": 3480,
+  "score": 82.0,
+  "totalPoints": 100.0,
+  "percentage": 82.0,
+  "passed": true
+}
+```
+
+`score`, `totalPoints`, `percentage` and `passed` are `null` when hidden from the
+student (see below).
+
+### `GET /api/v2/exam/results/me`
+
+```json
+{ "count": 1, "results": [ { "...": "attempt summary" } ] }
+```
+
+Scores stay hidden (`null`) until the attempt is `GRADED`.
+
+### `GET /api/v2/exam/sessions/{attemptId}/result`
+
+- The attempt must be `SUBMITTED` (`409` otherwise).
+- Students can only see their own (`404` for others) and only once `GRADED`. Before that they get the summary with `"message": "Your examination is still being checked."` and an empty `breakdown`.
+- Instructors can read attempts on exams they own (`403` otherwise); admins any.
+
+```json
+{
+  "attemptId": "att_9f8e7d",
+  "gradingStatus": "GRADED",
+  "score": 82.0,
+  "totalPoints": 100.0,
+  "percentage": 82.0,
+  "passed": true,
+  "breakdown": [
+    {
+      "questionId": "qst_ab12cd",
+      "orderNumber": 1,
+      "questionText": "Which protocol is stateless?",
+      "questionType": "MULTIPLE_CHOICE",
+      "pointsPossible": 2.0,
+      "pointsEarned": 2.0,
+      "isCorrect": true,
+      "status": "AUTO_GRADED",
+      "feedback": "",
+      "studentAnswer": "HTTP",
+      "correctAnswer": "HTTP"
+    }
+  ]
+}
+```
+
+The summary fields shown in the object above are also included. `correctAnswer`
+is shown to students only when the Exam Service has `SHOW_CORRECT_ANSWERS_TO_STUDENTS=1`
+(the default). Per-question `status` is `AUTO_GRADED`, `NEEDS_REVIEW` or
+`MANUALLY_GRADED`.
+
+### `GET /api/v2/exam/{examId}/results`
+
+Optional query: `status` = `PASSED`, `FAILED`, `PENDING_REVIEW` or `UNGRADED`
+(`400` for anything else).
+
+```json
+{
+  "examId": "exm_a1b2c3",
+  "examTitle": "Midterm Examination - Distributed Systems",
+  "passingPercent": 75,
+  "analytics": {
+    "totalSubmissions": 30,
+    "gradedCount": 28,
+    "pendingReviewCount": 2,
+    "passedCount": 24,
+    "failedCount": 4,
+    "averageScore": 78.4,
+    "highestScore": 98.0,
+    "lowestScore": 41.0
+  },
+  "results": [
+    { "...": "attempt summary", "result": "PASSED" }
+  ]
+}
+```
+
+`analytics` always covers all submissions; the `status` filter only affects
+`results`. Scores in the analytics only include graded attempts.
+
+### `GET /api/v2/exam/{examId}/results/export`
+
+Returns `text/csv` with these columns:
+
+```text
+student_id,score,total_points,percentage,result,time_used_sec,submitted_at
+```
+
+> The gateway only forwards the `Content-Type` of upstream responses, so the
+> `Content-Disposition` filename set by the Exam Service is not passed on. Clients
+> should choose their own file name.
+
+### `POST /api/v2/exam/sessions/{attemptId}/check`
+
+Re-runs auto-grading for a `SUBMITTED` attempt (manual grades are kept) and
+returns the attempt summary. `409` if the attempt isn't submitted yet.
+
+### `GET /api/v2/exam/reviews`
+
+Lists answers waiting for a human.
+
+| Query | Description |
+| --- | --- |
+| `status` | `pending` (default) or `reviewed`. |
+| `exam_id` | Limit to one exam. |
+
+```json
+{
+  "count": 1,
+  "results": [
+    {
+      "attemptId": "att_9f8e7d",
+      "examId": "exm_a1b2c3",
+      "studentId": "usr_1a2b3c4d",
+      "questionId": "qst_ef34gh",
+      "questionText": "Explain normalization.",
+      "questionType": "ESSAY",
+      "studentAnswer": "Normalization is ...",
+      "pointsPossible": 10.0,
+      "pointsEarned": 0.0,
+      "feedback": ""
+    }
+  ]
+}
+```
+
+Instructors only see their own exams.
+
+### `PATCH /api/v2/exam/sessions/{attemptId}/questions/{questionId}/grade`
+
+```json
+{ "points_earned": 8, "feedback": "Good explanation, missing 3NF." }
+```
+
+`points_earned` must be between 0 and the question's points (at most 2 decimals).
+`feedback` is optional. Note the snake_case field names.
+
+```json
+{
+  "questionId": "qst_ef34gh",
+  "pointsEarned": 8.0,
+  "status": "MANUALLY_GRADED",
+  "gradingStatus": "GRADED",
+  "score": 90.0,
+  "totalPoints": 100.0,
+  "percentage": 90.0,
+  "passed": true
+}
+```
+
+Errors: `400` invalid points, `403` not your exam, `404` attempt or question
+result not found (run `/check` first), `409` attempt not submitted.
+
+---
+
+## Security features
+
+### JWT verification
+
+For `/api/v1/exam*`, `/api/v1/exams*` and `/api/v2/exam*` the gateway verifies
+the Bearer token with PyJWT before proxying:
+
+- signature, using `JWT_SECRET` and `JWT_ALGORITHM` (default `HS256`);
+- required claims `exp` and `sub`;
+- issuer, when `JWT_ISSUER` is set (default `pyproctor-auth-service`).
+
+`JWT_SECRET` **must be identical** to `JWT_SIGNING_SECRET` on the Auth Service and
+Exam Service. The Exam Service verifies the token again (it additionally requires
+`iat`, `uid` and `role`) and enforces role permissions, so the gateway does not
+make role decisions for exam routes.
+
+### Identity and metadata headers
+
+All client headers are forwarded except hop-by-hop headers (`Connection`,
+`Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailers`,
+`Transfer-Encoding`, `Upgrade`), `Host`, `Content-Length` and `Accept-Encoding`.
+The gateway then sets:
+
+| Header | Value |
+| --- | --- |
+| `X-Request-ID` | Request ID (see [Request IDs](#request-ids)). |
+| `X-Forwarded-By` | `pyproctor-api-gateway` |
+| `Accept-Encoding` | `identity` (so upstream bodies are not compressed). |
+| `X-Gateway-Secret` | `GATEWAY_INTERNAL_SECRET`, when configured. |
+| `X-User-Id` | JWT `sub`. Protected routes only. |
+| `X-User-Role` | JWT `role`. Protected routes only. |
+| `X-User-Email` | JWT `email`, when present. Protected routes only. |
+
+The original `Authorization` header is forwarded too. Downstream services should
+rely on the verified JWT (as the Exam Service does), not on `X-User-*` headers.
+
+### Authentication rate limiting
+
+Requests under `/api/v1/auth` are limited per client IP (default 15 requests per
+60 seconds). This includes `login`, `refresh`, `me` and `logout`. A limited
+request returns `429` with a `Retry-After` header:
+
+```json
+{
+  "error": "Too many authentication requests. Please try again later.",
+  "retryAfter": 60,
+  "requestId": "3f1c2e0a-..."
+}
+```
+
+The limiter uses Django's cache. The default `LocMemCache` is per process, so use
+a shared cache (for example Redis) when running several workers or instances.
+
+### Request and upstream limits
+
+- Request bodies are limited to 2 MiB by default (`413` when exceeded).
+- Upstream calls time out after 10 seconds by default (`504`); connection failures return `502`.
+- Upstream redirects are not followed.
+
+### Transport hardening
+
+With `DEBUG=0` the settings enable SSL redirect (behind Render's
+`X-Forwarded-Proto`), secure cookies, HSTS, content-type sniffing protection, and
+`X-Frame-Options: DENY`. The proxy view is CSRF-exempt because it is a stateless
+API gateway protected by Bearer tokens.
+
+---
 
 ## Configuration
 
-Copy [.env.example](.env.example) and set the following values:
+Copy [`.env.example`](.env.example) to `.env` and set:
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `DEBUG` | No | `0` | Enables Django debug behavior when set to `1`. |
-| `SECRET_KEY` | Production | Development fallback | Django application secret. |
+| `DEBUG` | No | `0` | Set `1` for development only. |
+| `SECRET_KEY` | Production | Development fallback | Django secret key. |
 | `ALLOWED_HOSTS` | No | `localhost,127.0.0.1,.onrender.com` | Comma-separated allowed hosts. |
-| `JWT_SECRET` | Protected routes | Empty | Shared JWT signing secret. |
-| `JWT_ALGORITHM` | No | `HS256` | PyJWT signing algorithm. |
-| `JWT_ISSUER` | No | `pyproctor-auth-service` | Optional required JWT issuer. |
-| `AUTH_SERVICE_URL` | Recommended | Default auth service URL | Authentication upstream base URL. |
-| `EXAM_SERVICE_URL` | For exams | Empty | Exam upstream base URL. |
-| `GRADING_SERVICE_URL` | For grading | `https://grade-service-xh1l.onrender.com` | Grading upstream base URL. |
-| `RESULTS_SERVICE_URL` | For results | Empty | Results upstream base URL. |
-| `GATEWAY_INTERNAL_SECRET` | Recommended | Empty | Shared secret sent to upstream services. |
-| `AUTH_RATE_LIMIT_REQUESTS` | No | `15` | Authentication requests allowed per window. |
-| `AUTH_RATE_LIMIT_WINDOW_SECONDS` | No | `60` | Authentication rate-limit window. |
-| `UPSTREAM_TIMEOUT_SECONDS` | No | `10` | Upstream proxy request timeout. |
-| `MAX_BODY_BYTES` | No | `2097152` | Maximum gateway request body size. |
-| `OPS_WAKE_TOKEN` | Production operations | Empty | Required operation bearer token for wake/check routes. |
-| `HEALTH_CHECK_TIMEOUT_SECONDS` | No | `5` | Detailed health probe timeout. |
-| `WAKE_TIMEOUT_SECONDS` | No | `35` | Wake probe timeout. |
+| `JWT_SECRET` | Yes | Empty | Shared signing secret (same as the Auth Service's `JWT_SIGNING_SECRET`). Exam routes return `500` if empty. |
+| `JWT_ALGORITHM` | No | `HS256` | JWT algorithm. |
+| `JWT_ISSUER` | No | `pyproctor-auth-service` | Required token issuer. |
+| `AUTH_SERVICE_URL` | Recommended | `https://auth-service-33w4.onrender.com` | Auth Service base URL. |
+| `EXAM_SERVICE_URL` | Recommended | `https://exam-service-v2.onrender.com` | Exam Service base URL. |
+| `GATEWAY_INTERNAL_SECRET` | Recommended | Empty | Sent upstream as `X-Gateway-Secret`. |
+| `AUTH_RATE_LIMIT_REQUESTS` | No | `15` | Auth requests allowed per window. |
+| `AUTH_RATE_LIMIT_WINDOW_SECONDS` | No | `60` | Rate-limit window. |
+| `UPSTREAM_TIMEOUT_SECONDS` | No | `10` | Proxy timeout. |
+| `MAX_BODY_BYTES` | No | `2097152` | Maximum request body size. |
+| `OPS_WAKE_TOKEN` | Production | Empty | Protects `/check_microservice` and the wake endpoints. |
+| `HEALTH_CHECK_TIMEOUT_SECONDS` | No | `5` | Timeout for `/check_microservice` probes. |
+| `WAKE_TIMEOUT_SECONDS` | No | `35` | Timeout for `/wake` probes. |
 
-An upstream base URL must not end with `/api/v1/...`; the gateway appends the
-full incoming gateway path. For example,
-`EXAM_SERVICE_URL=https://exam.example.com` forwards
-`/api/v1/exams/attempts` to
-`https://exam.example.com/api/v1/exams/attempts`.
+Upstream base URLs must **not** include `/api/v1/...`. The gateway appends the
+full incoming path. For example, with `EXAM_SERVICE_URL=https://exam.example.com`,
+`POST /api/v1/exams/sessions/att_1/submit` is forwarded to
+`https://exam.example.com/api/v1/exam/sessions/att_1/submit`.
 
-## Local development
+## Local development and deployment
 
-Install dependencies and run migrations:
+Run locally:
 
 ```bash
 python -m pip install -r requirements.txt
@@ -252,20 +1005,29 @@ python manage.py migrate
 python manage.py runserver 0.0.0.0:8000
 ```
 
-With Docker Compose:
+With the dev container / Docker Compose:
 
 ```bash
 docker compose -f compose.dev.yml up --build
 ```
 
-The development container exposes the gateway on port `8000`.
-
-## Docker production
+Production image (Gunicorn, 2 workers, 4 threads):
 
 ```bash
 docker compose -f compose.prod.yml up --build -d
 ```
 
-The production image runs Gunicorn with two workers and four threads. Set
-`RUN_MIGRATIONS=1` and `COLLECT_STATIC=1` only as needed by the deployment
-entrypoint.
+Set `RUN_MIGRATIONS=1` and `COLLECT_STATIC=1` only when the entrypoint needs to
+run them. On Render, point the health check path at `/health`.
+
+---
+
+## Notes and current limitations
+
+- **Routed services**: the gateway currently routes only the Auth and Exam services. Grading and results now live inside the Exam Service under `/api/v2/exam`; there are no `/api/v1/grading` or `/api/v1/results` gateway routes.
+- **Student assignment**: an exam is shown to a student only if their `studentId` (a JWT claim such as `424001234`) is listed in `specificStudentId`. `block` and `yearLevel` are stored on the exam but are not used for assignment yet.
+- **Exam status**: new exams default to `PENDING` and are hidden from students. There is currently no endpoint to change an exam's status after creation, so create exams with `"status": "ACTIVE"` for students to see them.
+- **Exam window**: start and end time are enforced when the Exam Service has `ENFORCE_EXAM_WINDOW=1`. When it is `0` (the default) students can start an exam at any time.
+- **Slow upstreams**: the gateway's 10 second timeout can be shorter than a cold-start or a slow submit. See the note under [submit](#post-apiv1examsessionsattemptidsubmit).
+- **Client IP for rate limiting** is taken from the leftmost `X-Forwarded-For` value, which a client can set. Prefer the proxy-appended address if stricter limits are needed.
+- **Response headers**: only `Content-Type` is copied from upstream responses (plus `X-Request-ID`).
