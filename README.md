@@ -13,6 +13,7 @@ metadata, and proxies requests to the upstream services.
 - [Auth Service API](#auth-service-api)
 - [Exam Service API (v1)](#exam-service-api-v1)
 - [Exam Service API (v2: grading and results)](#exam-service-api-v2-grading-and-results)
+- [Client guidelines](#client-guidelines)
 - [Security features](#security-features)
 - [Configuration](#configuration)
 - [Local development and deployment](#local-development-and-deployment)
@@ -272,8 +273,8 @@ python manage.py create_admin --email admin@ntc.edu.ph --full-name "Ada Admin"
 }
 ```
 
-Errors: `400` invalid JSON, `401` `Invalid credentials` (also returned for
-inactive accounts).
+The email is matched case-insensitively. Errors: `400` invalid JSON, `401`
+`Invalid credentials` (also returned for inactive accounts).
 
 **Access token claims**
 
@@ -318,7 +319,9 @@ Returns `204` with no body. `401` if the access token is invalid.
 }
 ```
 
-`userId` is the user code (the same value as the token's `sub`).
+`userId` is the user code (the same value as the token's `sub`). `/me` does not
+return `studentId` or `yearLevel`; read those from the access token claims.
+`block` is only returned by the admin `GET /api/v1/auth/users` endpoint.
 
 ### `POST /api/v1/auth/register` (admin)
 
@@ -481,8 +484,8 @@ are included for students only.
 | `title` | string | Yes | Up to 255 characters. |
 | `duration` | integer | Yes | Minutes, 1 or more. |
 | `description`, `instruction` | string | No | |
-| `term`, `year`, `item` | integer | No | `item` is the number of items. |
-| `passingScore` | integer | No | Percent, 0 to 100. Defaults to the service's `DEFAULT_PASSING_PERCENT` (75). |
+| `term`, `year`, `item` | integer | No | 1 or more. `item` is the number of items. |
+| `passingScore` | integer | No | Percent, 0 or more. Values above 100 are accepted but treated as 100. Defaults to the service's `DEFAULT_PASSING_PERCENT` (75). |
 | `startTime`, `endTime` | string | No | ISO 8601 **with timezone** (for example `2026-12-14T01:00:00Z`). `endTime` must be after `startTime`. |
 | `status` | string | No | `PENDING` (default), `ACTIVE` or `CLOSED`. Students only see non-`PENDING` exams. |
 | `block`, `yearLevel` | integer[] | No | Stored on the exam. |
@@ -636,7 +639,8 @@ Saves answers and the remaining time while the attempt is `IN_PROGRESS`.
 `200`: `{ "attemptId": "att_9f8e7d", "savedAt": "...", "status": "IN_PROGRESS" }`.
 Errors: `400` (unknown question, choice from another question, `timeRemaining cannot
 increase`), `404` attempt not found (also returned for another student's attempt),
-`409` attempt is not `IN_PROGRESS`.
+`409` attempt is not `IN_PROGRESS` (`Attempt is <STATUS>; cannot autosave`),
+`403` for instructors.
 
 ### `POST /api/v1/exam/sessions/{attemptId}/submit`
 
@@ -664,8 +668,10 @@ attempt is locked. The attempt is then auto-graded.
 ```
 
 `gradingStatus` is `GRADED` when everything could be auto-graded, or
-`PENDING_REVIEW` when essays need an instructor. Errors: `400`, `404`, `409`
-`This exam was already submitted`.
+`PENDING_REVIEW` when essays need an instructor. Errors: `400`, `403`
+(instructors), `404`, `409` `This exam was already submitted`, and `409`
+`Attempt is <STATUS>; cannot submit` (for example when the attempt is `PAUSED`).
+Only the "already submitted" `409` means the exam is finished.
 
 > The gateway stops waiting after `UPSTREAM_TIMEOUT_SECONDS`. A `504` on submit
 > does not mean the submission failed. Retry: if it was saved you get
@@ -899,6 +905,24 @@ result not found (run `/check` first), `409` attempt not submitted.
 
 ---
 
+## Client guidelines
+
+Rules every client (web portal, mobile app, desktop app) should follow:
+
+1. **Talk only to the gateway.** Never call the Auth or Exam services directly.
+2. **Use generous timeouts** (30 seconds or more), and call [`/wake`](#get--post-wake) first when a demo or exam is about to start.
+3. **Token refresh**: keep the access token in memory. On a `401` from a protected route, call `POST /api/v1/auth/refresh` once and retry the request. If the refresh fails, send the user back to sign-in. Do not retry in a loop.
+4. **Rate limits**: on `429`, wait for `Retry-After` seconds. `/me`, `/refresh` and `/logout` count toward the limit too.
+5. **Submitting an exam**:
+   - `200` with `status: "SUBMITTED"` is success.
+   - `409 This exam was already submitted` is also success (an earlier attempt got through).
+   - `502` or `504` is unknown: retry, do not assume failure.
+   - Any other `409` (for example `Attempt is PAUSED; cannot submit`) is a failure.
+6. **Roles**: the server enforces permissions. Clients should only hide UI, never rely on hiding it.
+7. **Secrets**: never log tokens or passwords, and never put the JWT secret or any service secret in a client.
+
+---
+
 ## Security features
 
 ### JWT verification
@@ -909,6 +933,9 @@ the Bearer token with PyJWT before proxying:
 - signature, using `JWT_SECRET` and `JWT_ALGORITHM` (default `HS256`);
 - required claims `exp` and `sub`;
 - issuer, when `JWT_ISSUER` is set (default `pyproctor-auth-service`).
+
+The header must use the exact scheme `Bearer ` (capital `B`, one space). Anything
+else is treated as a missing token (`401 Missing Bearer token`).
 
 `JWT_SECRET` **must be identical** to `JWT_SIGNING_SECRET` on the Auth Service and
 Exam Service. The Exam Service verifies the token again (it additionally requires
@@ -934,6 +961,10 @@ The gateway then sets:
 
 The original `Authorization` header is forwarded too. Downstream services should
 rely on the verified JWT (as the Exam Service does), not on `X-User-*` headers.
+The gateway does not strip `X-User-*` headers sent by clients: on
+`/api/v1/auth` routes they pass through untouched, and on protected routes
+`X-User-Email` is not overwritten when the token has no `email` claim. Never use
+these headers for authorization.
 
 ### Authentication rate limiting
 
@@ -951,6 +982,8 @@ request returns `429` with a `Retry-After` header:
 
 The limiter uses Django's cache. The default `LocMemCache` is per process, so use
 a shared cache (for example Redis) when running several workers or instances.
+With the default cache, `retryAfter` is always the full window length, not the
+time actually left.
 
 ### Request and upstream limits
 
@@ -1010,6 +1043,10 @@ With the dev container / Docker Compose:
 ```bash
 docker compose -f compose.dev.yml up --build
 ```
+
+`compose.dev.yml` only keeps the container running (`sleep infinity`). Open the
+folder in the VS Code Dev Container and run
+`python manage.py runserver 0.0.0.0:8000` inside it.
 
 Production image (Gunicorn, 2 workers, 4 threads):
 
