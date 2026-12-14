@@ -262,6 +262,7 @@ rejects tokens of deactivated users immediately.
 | `POST` | `/api/v1/auth/refresh` | None (refresh token in body) | Get a new access token. |
 | `POST` | `/api/v1/auth/logout` | Bearer | Revoke a refresh token. |
 | `GET` | `/api/v1/auth/me` | Bearer | Current user profile. |
+| `POST` | `/api/v1/auth/change-password` | Bearer | Change the signed-in user's password. |
 | `GET` | `/api/v1/auth/users` | Admin | List users (filter, search, paginate). |
 | `PATCH` | `/api/v1/auth/users/{userId}/status` | Admin | Activate or deactivate a user. |
 
@@ -348,6 +349,32 @@ invalid.
 return `studentId`, `yearLevel` or `block`; read `studentId` and `yearLevel` from
 the access token claims. `block` is only returned by the admin
 `GET /api/v1/auth/users` endpoint.
+
+### `POST /api/v1/auth/change-password`
+
+Requires a Bearer token. Works for every role.
+
+```json
+{ "currentPassword": "OldPassword123!", "newPassword": "NewPassword456!" }
+```
+
+`200` returns a new token pair:
+
+```json
+{
+  "accessToken": "<jwt>",
+  "refreshToken": "<opaque token>",
+  "tokenType": "Bearer",
+  "expiresIn": 3600
+}
+```
+
+All of the user's previous refresh tokens are revoked (other devices must sign in
+again). The client must replace its stored access and refresh tokens with the new ones.
+
+Errors: `400` invalid JSON, missing fields, `newPassword` shorter than 8 characters
+or equal to `currentPassword`; `401` invalid access token; `403`
+`Current password is incorrect`.
 
 ### `POST /api/v1/auth/register` (admin)
 
